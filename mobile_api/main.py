@@ -82,6 +82,7 @@ def _ensure_pipeline() -> None:
     _cache.update(
         df=df,
         windows=windows,
+        features=features,
         val_results=val_results,
         dataset_val=dataset_val,
         states=states,
@@ -115,13 +116,24 @@ def milling_overview():
 
 
 @app.get("/api/milling/timeseries")
-def milling_timeseries(minutes: int = 30):
-    """Raw I1/I2/I3/I_avg samples for the last `minutes` of the dataset."""
+def milling_timeseries(minutes: int = 30, skip_seconds: int = 30):
+    """
+    Raw I1/I2/I3/I_avg samples for the last `minutes` of the dataset.
+
+    Drops the first `skip_seconds` of whatever window this returns, since a
+    motor/spindle startup draws a brief, large inrush current that otherwise
+    dominates the chart's Y-axis scale and makes the actual steady-running
+    current look like a flat line by comparison.
+    """
     _ensure_pipeline()
     df = _cache["df"]
     end_ts = df["timestamp"].iloc[-1]
     start_ts = end_ts - pd.Timedelta(minutes=minutes)
     view = df[(df["timestamp"] >= start_ts) & (df["timestamp"] <= end_ts)]
+
+    if len(view) and skip_seconds > 0:
+        trimmed_start = view["timestamp"].iloc[0] + pd.Timedelta(seconds=skip_seconds)
+        view = view[view["timestamp"] >= trimmed_start]
 
     return [
         {
@@ -137,18 +149,26 @@ def milling_timeseries(minutes: int = 30):
 
 @app.get("/api/milling/states")
 def milling_states():
-    """Per-window load state (OFF/IDLE/NORMAL/PEAK), for a timeline view."""
+    """
+    Per-window load state (OFF/IDLE/NORMAL/PEAK) and RMS current, across the
+    ENTIRE dataset (not just a recent slice) — one entry per 20s analysis
+    window, ~1005 total. This is the "whole history" view: small enough to
+    send in one response, unlike the 110k+ raw samples.
+    """
     _ensure_pipeline()
     windows = _cache["windows"]
+    features = _cache["features"]
     states = _cache["states"]
     win_centres = _cache["win_centres"]
 
     return [
         {
+            "index": i,
             "start_time": w.start_time.isoformat(),
             "end_time": w.end_time.isoformat(),
             "centre": pd.Timestamp(c).isoformat(),
             "state": s,
+            "rms_i_avg": round(float(f.rms_i_avg), 4),
         }
-        for w, s, c in zip(windows, states, win_centres)
+        for i, (w, s, c, f) in enumerate(zip(windows, states, win_centres, features))
     ]
