@@ -154,6 +154,7 @@ def auto_window_size(
     max_window_fraction: float = 0.2,
     detrend: bool = True,
     use_periodicity: bool = True,
+    min_window_samples: float = 5.0,
 ) -> dict:
     """
     Recommend a window size (seconds) for `signal`, sampled at `sample_rate`.
@@ -186,6 +187,14 @@ def auto_window_size(
     use_periodicity     : if True (default), try dominant-cycle detection
                           before falling back to noise decorrelation. Set
                           False to force the old behaviour for comparison.
+    min_window_samples  : (fallback tier only) hard floor on the result, in
+                          samples. Default 5 suits general feature/FFT
+                          windows. Pass 1.0 when the caller wants the
+                          finest-grained reliable unit instead (e.g. for
+                          classifying discrete operating states, where a
+                          longer window would blend together multiple real
+                          states instead of isolating one -- see
+                          auto_calibration/calibrate.py).
 
     Returns
     -------
@@ -245,7 +254,7 @@ def auto_window_size(
     window_size_sec = k_periods * tau_sec
 
     upper_bound = max(total_duration_sec * max_window_fraction, 2.0 / sample_rate)
-    lower_bound = 5.0 / sample_rate
+    lower_bound = min_window_samples / sample_rate
     window_size_sec = float(np.clip(window_size_sec, lower_bound, upper_bound))
 
     return {

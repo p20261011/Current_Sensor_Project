@@ -16,9 +16,26 @@ pieces already built and validated on their own:
   - auto_calibration.state_thresholds.auto_calibrate_states (given
     readings at that timescale, what operating states exist?)
 
-Windowing has to happen first: state detection clusters per-WINDOW RMS
-values, not raw samples, because raw samples are too noisy to cluster
-meaningfully (same reasoning as in window_size.py's module docstring).
+IMPORTANT: this needs TWO DIFFERENT window sizes, not one, found the hard
+way on real Conveyer/Robo data. auto_window_size()'s default answer is
+tuned to span one full work CYCLE (useful for FFT/periodicity analysis) --
+but a cycle is usually made of several distinct sub-phases (e.g. a
+conveyor's stopped -> start-inrush -> running -> stop-transition), so a
+window that long BLENDS those phases together into one blurry average
+instead of isolating them. Verified empirically: clustering Conveyer's
+cyclic-run data with 30s windows (the detected cycle length) found 4
+nearly-identical clusters (0.509-0.54A, a fake, blended split); clustering
+with ~1s windows (the finest reliable grain) found the REAL 4 phases
+(0.286A stopped / 0.458A stop-transition / 0.584A running / 0.679A
+start-inrush) with much stronger separation. Robo showed the same pattern
+(well_separated flipped from False to True once given the finer window).
+
+So state clustering here deliberately asks auto_window_size() for its
+FALLBACK-tier answer with k_periods=1 and no artificial 5-sample floor
+(min_window_samples=1.0) -- the shortest window that's still one
+decorrelation-grain long, not "one full cycle." Windowing still happens
+before clustering (raw samples are noisier than a quick 1-grain average),
+just at a much finer grain than the cycle-level window used elsewhere.
 """
 
 from __future__ import annotations
@@ -65,12 +82,24 @@ def auto_calibrate(
     Returns
     -------
     dict with:
-      window_size_sec  : recommended window size, seconds
-      window_size_info : full diagnostics from auto_window_size
-      states            : full result dict from auto_calibrate_states
-      n_windows         : how many windows the baseline recording produced
-                         at the recommended window size (useful to flag a
-                         baseline recording that was too short)
+      window_size_sec        : recommended CYCLE window size, seconds --
+                               for FFT/periodicity-style feature extraction
+                               (one window should span one full work cycle
+                               when the machine has one).
+      window_size_info       : full diagnostics from auto_window_size for
+                               the cycle window.
+      state_window_size_sec  : recommended STATE-CLASSIFICATION window,
+                               seconds -- deliberately much finer-grained,
+                               so each window sits inside a single
+                               operating phase instead of blending several
+                               together (see module docstring).
+      state_window_size_info : full diagnostics from auto_window_size for
+                               the state window.
+      states                 : full result dict from auto_calibrate_states,
+                               computed on state-window-sized chunks.
+      n_windows               : how many state windows the baseline
+                               recording produced (useful to flag a
+                               baseline recording that was too short).
     """
     signal = np.asarray(signal, dtype=np.float64)
     signal = signal[np.isfinite(signal)]
@@ -78,12 +107,23 @@ def auto_calibrate(
     window_info = auto_window_size(signal, sample_rate)
     window_size_sec = window_info["window_size_sec"]
 
-    window_rms = _window_rms(signal, sample_rate, window_size_sec)
+    state_window_info = auto_window_size(
+        signal,
+        sample_rate,
+        use_periodicity=False,
+        k_periods=1.0,
+        min_window_samples=1.0,
+    )
+    state_window_size_sec = state_window_info["window_size_sec"]
+
+    window_rms = _window_rms(signal, sample_rate, state_window_size_sec)
     states = auto_calibrate_states(window_rms, n_states=n_states)
 
     return {
         "window_size_sec": window_size_sec,
         "window_size_info": window_info,
+        "state_window_size_sec": state_window_size_sec,
+        "state_window_size_info": state_window_info,
         "states": states,
         "n_windows": len(window_rms),
     }
