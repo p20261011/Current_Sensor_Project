@@ -159,3 +159,62 @@ def auto_calibrate_states(
         "labels": labels,
         "method": "gmm",
     }
+
+
+def auto_calibrate_states_adaptive(
+    window_values: np.ndarray,
+    max_states: int = 4,
+    min_states: int = 2,
+    min_separation_score: float = 1.0,
+    min_windows_per_state: int = 5,
+    random_state: int = 0,
+) -> dict:
+    """
+    Find how many operating states a machine ACTUALLY has, instead of
+    always forcing `max_states`.
+
+    Why this exists: forcing a fixed count (e.g. always 4, for the
+    OFF/IDLE/NORMAL/PEAK convention) breaks on machines whose "running"
+    range is a continuum rather than a few discrete tiers -- Milling is the
+    confirmed real example: it only has 2 genuinely separable states (off,
+    on), and forcing 4 makes the GMM manufacture a fake split by cutting
+    that continuum into overlapping pieces (verified: two of the forced
+    clusters came out with means 3.32A and 3.346A, essentially on top of
+    each other, separation score 0.02). That's a worse answer than just
+    saying "this machine has 2 real states."
+
+    Approach: try n_states = max_states, max_states-1, ..., min_states, and
+    keep the LARGEST count where auto_calibrate_states() reports
+    well_separated=True (every single boundary clears min_separation_score)
+    -- i.e. the most granular split that's still entirely trustworthy. If
+    nothing clears the bar even at min_states, return the min_states result
+    anyway (so the caller always gets a usable answer), still honestly
+    flagged well_separated=False.
+    """
+    fallback = None
+    tried_counts: set[int] = set()
+    for k in range(max_states, min_states - 1, -1):
+        result = auto_calibrate_states(
+            window_values,
+            n_states=k,
+            min_separation_score=min_separation_score,
+            min_windows_per_state=min_windows_per_state,
+            random_state=random_state,
+        )
+        actual_k = result["n_states_used"]
+        if actual_k in tried_counts:
+            # Data itself already capped the achievable count below k
+            # (see auto_calibrate_states' own min_windows_per_state logic)
+            # -- re-fitting the same effective count again is wasted work.
+            continue
+        tried_counts.add(actual_k)
+
+        if result["well_separated"]:
+            return result
+        fallback = result  # overwritten each time, so it ends up being the
+                            # smallest count actually tried -- the safest
+                            # fallback when nothing cleared the bar.
+        if actual_k <= min_states:
+            break
+
+    return fallback

@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .state_thresholds import auto_calibrate_states
+from .state_thresholds import auto_calibrate_states_adaptive
 from .window_size import auto_window_size
 
 
@@ -64,7 +64,7 @@ def _window_rms(signal: np.ndarray, sample_rate: float, window_size_sec: float) 
 def auto_calibrate(
     signal: np.ndarray,
     sample_rate: float,
-    n_states: int = 4,
+    max_states: int = 4,
 ) -> dict:
     """
     Run the full zero-configuration calibration pass for one machine.
@@ -75,9 +75,18 @@ def auto_calibrate(
                  i_avg) from a short baseline recording covering the
                  machine's normal range of operation (idle through peak).
     sample_rate : samples per second.
-    n_states    : how many operating states to look for (default 4, for
-                 the OFF/IDLE/NORMAL/PEAK convention used elsewhere in this
-                 project).
+    max_states  : the MOST states to look for (4, for the OFF/IDLE/NORMAL/
+                 PEAK convention used elsewhere in this project) -- NOT a
+                 fixed count. The actual number used is found by trying
+                 max_states, max_states-1, ... down to 2, and keeping the
+                 largest count where every state is genuinely separated.
+                 This matters: forcing a fixed count breaks on machines
+                 like Milling, whose "running" range is a continuum rather
+                 than discrete tiers -- it only has 2 real states (off,
+                 on), and forcing 4 manufactures a fake split (verified:
+                 two forced clusters landed at 3.32A/3.346A, essentially on
+                 top of each other). See state_thresholds.
+                 auto_calibrate_states_adaptive for the search itself.
 
     Returns
     -------
@@ -117,7 +126,7 @@ def auto_calibrate(
     state_window_size_sec = state_window_info["window_size_sec"]
 
     window_rms = _window_rms(signal, sample_rate, state_window_size_sec)
-    states = auto_calibrate_states(window_rms, n_states=n_states)
+    states = auto_calibrate_states_adaptive(window_rms, max_states=max_states)
 
     return {
         "window_size_sec": window_size_sec,
