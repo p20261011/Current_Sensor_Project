@@ -82,7 +82,18 @@ else:
         signal = raw[col].to_numpy()
         default_machine_id = Path(uploaded.name).stem
 
-machine_id = st.text_input("Machine ID (used as the saved filename)", value=default_machine_id)
+# Streamlit only honours `value=` the first time a widget is created -- on
+# later reruns it keeps whatever the user (or a previous preset) left in
+# session_state, and `value=` is silently ignored. Without this guard,
+# switching the preset dropdown from e.g. Robo to Milling would leave the
+# text box still showing "robo" while Milling's signal was loaded, so
+# clicking Save would overwrite robo.json's data into milling.json's file --
+# exactly what happened here. Forcing session_state to track the preset
+# keeps the box in sync whenever the underlying signal actually changes.
+if st.session_state.get("_machine_id_source") != default_machine_id:
+    st.session_state["machine_id_input"] = default_machine_id
+    st.session_state["_machine_id_source"] = default_machine_id
+machine_id = st.text_input("Machine ID (used as the saved filename)", key="machine_id_input")
 
 if signal is not None and st.button("Run calibration", type="primary"):
     with st.spinner("Analysing baseline recording..."):
