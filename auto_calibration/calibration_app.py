@@ -115,17 +115,37 @@ if "calibration" in st.session_state:
         n = states["n_states_used"]
         total_weight = sum(states["cluster_weights"]) or 1.0
 
-        if not states["well_separated"]:
-            st.warning(
-                "This machine's states aren't all cleanly separated -- some of the "
-                "boundaries below are low-confidence (the system is being honest "
-                "about it, not forcing a clean answer that isn't really there)."
-            )
-
         # Histogram of state-window values, with cluster boundaries overlaid,
         # so the operator can SEE whether the split looks real.
         from auto_calibration.calibrate import _window_rms
         window_vals = _window_rms(np.asarray(sig, dtype=np.float64), rate, cfg["state_window_size_sec"])
+
+        if not states["well_separated"]:
+            global_min = float(window_vals.min())
+            global_max = float(window_vals.max())
+            lowest_mean = states["cluster_means"][0]
+            off_gap_fraction = (lowest_mean - global_min) / max(global_max - global_min, 1e-9)
+            worst_sep = min(states["separation_scores"]) if states["separation_scores"] else 0.0
+
+            if off_gap_fraction > 0.3:
+                st.error(
+                    f"No reliable off/idle state found in this recording. The signal ranged "
+                    f"{global_min:.2f}A to {global_max:.2f}A, but the best candidate 'off' level "
+                    f"({lowest_mean:.2f}A) is nowhere near the recording's own minimum -- separation "
+                    f"score {worst_sep:.2f}, need at least 1.0 to trust a split. This almost always "
+                    f"means the machine never actually powered off during this baseline recording "
+                    f"(most likely it was left running continuously the whole time). **Don't trust "
+                    f"the numbers below as real states.** Either record a longer baseline that "
+                    f"includes a genuine off period, or confirm this machine runs continuously and "
+                    f"treat it as a single always-on state."
+                )
+            else:
+                st.warning(
+                    "This machine's states aren't all cleanly separated -- some of the "
+                    "boundaries below are low-confidence (the system is being honest "
+                    "about it, not forcing a clean answer that isn't really there)."
+                )
+
         fig = go.Figure()
         fig.add_trace(go.Histogram(x=window_vals, nbinsx=60, name="readings"))
         for t in states["thresholds"]:
