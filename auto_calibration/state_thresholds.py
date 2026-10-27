@@ -218,3 +218,166 @@ def auto_calibrate_states_adaptive(
             break
 
     return fallback
+
+
+def _try_binary_split(
+    values: np.ndarray,
+    min_separation_score: float,
+    min_windows_per_state: int,
+    random_state: int,
+):
+    """
+    Try splitting `values` into exactly 2 groups. Returns (low_values,
+    high_values) if the split is genuinely well-separated and both sides
+    have enough data, else None (meaning: treat `values` as one leaf state).
+    """
+    if len(values) < 2 * min_windows_per_state:
+        return None
+    result = auto_calibrate_states(
+        values,
+        n_states=2,
+        min_separation_score=min_separation_score,
+        min_windows_per_state=min_windows_per_state,
+        random_state=random_state,
+    )
+    if result["n_states_used"] < 2 or not result["well_separated"]:
+        return None
+    threshold = result["thresholds"][0]
+    lo = values[values < threshold]
+    hi = values[values >= threshold]
+    if len(lo) < min_windows_per_state or len(hi) < min_windows_per_state:
+        return None
+    return lo, hi
+
+
+def _recursive_split(
+    values: np.ndarray,
+    depth: int,
+    max_depth: int,
+    min_separation_score: float,
+    min_windows_per_state: int,
+    random_state: int,
+) -> list[np.ndarray]:
+    """Recursively binary-split `values`; returns a list of leaf arrays."""
+    if depth >= max_depth:
+        return [values]
+    split = _try_binary_split(values, min_separation_score, min_windows_per_state, random_state)
+    if split is None:
+        return [values]
+    lo, hi = split
+    return _recursive_split(
+        lo, depth + 1, max_depth, min_separation_score, min_windows_per_state, random_state
+    ) + _recursive_split(
+        hi, depth + 1, max_depth, min_separation_score, min_windows_per_state, random_state
+    )
+
+
+def auto_calibrate_states_hierarchical(
+    window_values: np.ndarray,
+    max_depth: int = 3,
+    max_total_states: int = 8,
+    min_separation_score: float = 1.0,
+    min_windows_per_state: int = 10,
+    random_state: int = 0,
+) -> dict:
+    """
+    Discover operating states at ANY scale, not just the dominant one.
+
+    Why this exists: auto_calibrate_states_adaptive() does one flat GMM fit
+    across the WHOLE current range. That's blind to small-but-real
+    structure sitting next to large-scale structure -- verified on Milling:
+    its "off" cluster (found by the flat method as one blob, ~1A) is
+    actually 3 genuinely separate states (0.78A / 1.09A / 1.44A, separation
+    scores 5.3 and 1.2) that are statistically invisible next to Milling's
+    huge 2-34A running continuum. A flat fit spends its "attention" wherever
+    the overall variance is biggest, so a small real distinction loses to a
+    big messy one every time, no matter how clean the small distinction is
+    on its own.
+
+    Approach: RECURSIVE BINARY SPLITTING. At each node, try to split the
+    current subset into exactly 2 groups (_try_binary_split); if that split
+    is genuinely well-separated, recurse into EACH half and try again,
+    independently -- so a small subset's internal structure is judged only
+    against its own scale, never diluted by a much bigger subset sitting
+    next to it. Recursion stops on a branch (making it a leaf = one final
+    state) when a 2-way split there isn't well-separated, or max_depth is
+    hit. This is the same idea as a decision tree / Jenks natural-breaks
+    style recursive partitioning, just gated by our own separation-score
+    honesty check at every step instead of a fixed split count.
+
+    The OUTPUT SHAPE is identical to auto_calibrate_states()'s -- flat,
+    ascending cluster_means/stds/weights/thresholds -- so nothing downstream
+    (live_classifier, calibration_app, live_state_app) needs to change.
+    Hierarchical search only changes HOW the states are found, not the
+    shape of the answer.
+    """
+    values = np.asarray(window_values, dtype=np.float64)
+    values = values[np.isfinite(values)]
+    n = len(values)
+
+    if n < 2 * min_windows_per_state:
+        return {
+            "thresholds": [],
+            "cluster_means": [],
+            "cluster_stds": [],
+            "cluster_weights": [],
+            "separation_scores": [],
+            "well_separated": False,
+            "n_states_used": 0,
+            "labels": [],
+            "method": "insufficient_data",
+        }
+
+    leaves = _recursive_split(values, 0, max_depth, min_separation_score, min_windows_per_state, random_state)
+    leaves.sort(key=lambda arr: float(np.mean(arr)))
+
+    # Safety cap: if recursion produced more leaves than max_total_states,
+    # repeatedly merge whichever ADJACENT pair is least separated until
+    # we're back at the cap. Keeps pathological over-splitting bounded
+    # without needing to re-tune max_depth/min_separation_score per machine.
+    def _leaf_stats(arrs):
+        means = [float(np.mean(a)) for a in arrs]
+        stds = [max(float(np.std(a)), 1e-6) for a in arrs]
+        return means, stds
+
+    while len(leaves) > max_total_states:
+        means, stds = _leaf_stats(leaves)
+        gaps = [
+            (means[i + 1] - means[i]) / (stds[i] + stds[i + 1])
+            for i in range(len(leaves) - 1)
+        ]
+        merge_at = int(np.argmin(gaps))
+        leaves[merge_at] = np.concatenate([leaves[merge_at], leaves[merge_at + 1]])
+        del leaves[merge_at + 1]
+
+    means, stds = _leaf_stats(leaves)
+    weights = [len(a) / n for a in leaves]
+    n_states_used = len(leaves)
+
+    thresholds = [
+        _boundary(means[i], stds[i], means[i + 1], stds[i + 1])
+        for i in range(n_states_used - 1)
+    ]
+    separation_scores = [
+        float((means[i + 1] - means[i]) / (stds[i] + stds[i + 1] + 1e-9))
+        for i in range(n_states_used - 1)
+    ]
+    well_separated = all(s >= min_separation_score for s in separation_scores) if separation_scores else True
+
+    labels = (
+        DEFAULT_STATE_LABELS_4
+        if n_states_used == 4
+        else [f"state_{i}" for i in range(n_states_used)]
+    )
+
+    return {
+        "thresholds": [float(t) for t in thresholds],
+        "cluster_means": [float(m) for m in means],
+        "cluster_stds": [float(s) for s in stds],
+        "cluster_weights": [float(w) for w in weights],
+        "separation_scores": separation_scores,
+        "well_separated": well_separated,
+        "n_states_used": n_states_used,
+        "labels": labels,
+        "method": "hierarchical_gmm",
+    }

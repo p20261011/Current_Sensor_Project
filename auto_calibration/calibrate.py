@@ -36,13 +36,38 @@ FALLBACK-tier answer with k_periods=1 and no artificial 5-sample floor
 decorrelation-grain long, not "one full cycle." Windowing still happens
 before clustering (raw samples are noisier than a quick 1-grain average),
 just at a much finer grain than the cycle-level window used elsewhere.
+
+A SECOND, separate problem turned up once hierarchical clustering could
+find fine structure: a fine state window is only correct for machines that
+genuinely DWELL at discrete levels (Milling/Robo/Conveyer: flat for
+several seconds, then a sharp jump). Wave Soldering and the induction
+motor dataset instead CONTINUOUSLY SWEEP through their whole range every
+cycle, with no flat spots at all (verified on Wave Soldering's raw trace:
+1.88 -> 21.93 -> 8.88 -> 3.52 -> 1.82 -> 21.97 -> ..., a smooth repeating
+decay curve, never holding still). A fine window there just samples
+different POINTS along one smooth ripple, which clustering then
+misreports as several fake "states" -- confirmed: Wave Soldering came out
+with 8 suspiciously evenly-spaced clusters (~3A apart), the signature of
+slicing a smooth sweep into equal pieces, not finding real structure.
+
+The fix: measure DWELLING FRACTION first (what fraction of consecutive
+samples barely change at all -- see _dwelling_fraction). Machines that
+genuinely dwell (Milling 0.97, Robo 0.72, Conveyer 0.58) keep the fine
+state window as before. Machines that don't (Wave Soldering 0.12,
+induction motor 0.31) get a MUCH LONGER state window instead -- several
+multiples of the detected cycle length, so the ripple averages out across
+many repeats and only genuine slower state changes (if any exist in the
+recording) survive. Verified on Wave Soldering: smoothing over 5/10/20
+cycle-lengths all consistently collapse to exactly 1 real state (~12.7A)
+-- the honest answer, since this recording never actually captured a
+genuine off/idle period, just continuous running with internal ripple.
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-from .state_thresholds import auto_calibrate_states_adaptive
+from .state_thresholds import auto_calibrate_states_hierarchical
 from .window_size import auto_window_size
 
 
@@ -61,32 +86,54 @@ def _window_rms(signal: np.ndarray, sample_rate: float, window_size_sec: float) 
     return np.sqrt(np.mean(trimmed**2, axis=1))
 
 
+DWELLING_THRESHOLD = 0.4
+SMOOTHING_CYCLES = 10.0
+
+
+def _dwelling_fraction(signal: np.ndarray, rel_threshold: float = 0.02) -> float:
+    """
+    What fraction of consecutive samples barely change at all (relative to
+    the signal's overall range)? High = the signal holds flat at discrete
+    levels between sharp jumps (a real state machine). Low = the signal is
+    continuously in motion with no flat spots (e.g. a smooth repeating
+    ripple/duty-cycle) -- in which case per-sample clustering would mistake
+    different points along one smooth sweep for separate "states."
+    """
+    rng = float(signal.max() - signal.min())
+    if rng <= 0:
+        return 1.0
+    diffs = np.abs(np.diff(signal))
+    return float((diffs < rel_threshold * rng).mean())
+
+
 def auto_calibrate(
     signal: np.ndarray,
     sample_rate: float,
-    max_states: int = 4,
+    max_total_states: int = 8,
 ) -> dict:
     """
     Run the full zero-configuration calibration pass for one machine.
 
     Parameters
     ----------
-    signal      : 1-D array of a representative current channel (e.g.
-                 i_avg) from a short baseline recording covering the
-                 machine's normal range of operation (idle through peak).
-    sample_rate : samples per second.
-    max_states  : the MOST states to look for (4, for the OFF/IDLE/NORMAL/
-                 PEAK convention used elsewhere in this project) -- NOT a
-                 fixed count. The actual number used is found by trying
-                 max_states, max_states-1, ... down to 2, and keeping the
-                 largest count where every state is genuinely separated.
-                 This matters: forcing a fixed count breaks on machines
-                 like Milling, whose "running" range is a continuum rather
-                 than discrete tiers -- it only has 2 real states (off,
-                 on), and forcing 4 manufactures a fake split (verified:
-                 two forced clusters landed at 3.32A/3.346A, essentially on
-                 top of each other). See state_thresholds.
-                 auto_calibrate_states_adaptive for the search itself.
+    signal           : 1-D array of a representative current channel (e.g.
+                      i_avg) from a short baseline recording covering the
+                      machine's normal range of operation (idle through
+                      peak).
+    sample_rate      : samples per second.
+    max_total_states : a safety cap, not a target -- how many states are
+                      found is discovered per machine via recursive binary
+                      splitting (see state_thresholds.
+                      auto_calibrate_states_hierarchical), not forced to a
+                      fixed count. This matters: a single flat clustering
+                      pass is blind to small-but-real structure sitting
+                      next to large-scale structure -- verified on Milling,
+                      whose "off" cluster is actually 3 separate real
+                      states (0.78A/1.09A/1.44A) invisible to a flat fit
+                      because they're statistically swamped by Milling's
+                      huge 2-34A running continuum. Recursive splitting
+                      judges each subset's internal structure only against
+                      its own scale, so it finds structure at every level.
 
     Returns
     -------
@@ -123,16 +170,30 @@ def auto_calibrate(
         k_periods=1.0,
         min_window_samples=1.0,
     )
-    state_window_size_sec = state_window_info["window_size_sec"]
+    fine_state_window_sec = state_window_info["window_size_sec"]
+
+    dwelling_fraction = _dwelling_fraction(signal)
+    if dwelling_fraction < DWELLING_THRESHOLD:
+        # Continuously sweeping, no real dwelling -- a fine window would
+        # just sample different points along one smooth ripple. Smooth over
+        # several multiples of the cycle length instead, so the ripple
+        # averages out and only genuine slower state changes remain.
+        if window_info["method"] == "dominant_cycle":
+            state_window_size_sec = max(fine_state_window_sec, window_info["period_sec"] * SMOOTHING_CYCLES)
+        else:
+            state_window_size_sec = max(fine_state_window_sec, window_size_sec)
+    else:
+        state_window_size_sec = fine_state_window_sec
 
     window_rms = _window_rms(signal, sample_rate, state_window_size_sec)
-    states = auto_calibrate_states_adaptive(window_rms, max_states=max_states)
+    states = auto_calibrate_states_hierarchical(window_rms, max_total_states=max_total_states)
 
     return {
         "window_size_sec": window_size_sec,
         "window_size_info": window_info,
         "state_window_size_sec": state_window_size_sec,
         "state_window_size_info": state_window_info,
+        "dwelling_fraction": dwelling_fraction,
         "states": states,
         "n_windows": len(window_rms),
     }
