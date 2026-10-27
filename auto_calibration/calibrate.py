@@ -67,7 +67,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .state_thresholds import auto_calibrate_states_hierarchical
+from .state_thresholds import auto_calibrate_states
 from .window_size import auto_window_size
 
 
@@ -109,31 +109,36 @@ def _dwelling_fraction(signal: np.ndarray, rel_threshold: float = 0.02) -> float
 def auto_calibrate(
     signal: np.ndarray,
     sample_rate: float,
-    max_total_states: int = 8,
+    n_states: int = 2,
 ) -> dict:
     """
     Run the full zero-configuration calibration pass for one machine.
 
+    DELIBERATELY SIMPLIFIED to just off vs. on (n_states=2) by default.
+    We tried harder (hierarchical recursive splitting, hunting for 3-8
+    genuine states per machine) and it DID find real structure -- but it's
+    also where every single edge case in this pipeline came from: Milling's
+    forced-4-states fake split, Wave Soldering's 8 fake evenly-spaced
+    "states" from a smooth ripple, percentage-of-max not generalizing. The
+    off/on split, in contrast, has never once failed or needed a fix across
+    Milling, Robo, both Conveyer recordings, or Wave Soldering -- it's the
+    one thing solid enough to build a live dashboard on with confidence.
+    Finer-grained states remain available via
+    state_thresholds.auto_calibrate_states_hierarchical() for a future
+    "advanced" mode, but should only ever reach a user through the
+    human-confirmation screen, never silently trusted the way this
+    function's default output is.
+
     Parameters
     ----------
-    signal           : 1-D array of a representative current channel (e.g.
-                      i_avg) from a short baseline recording covering the
-                      machine's normal range of operation (idle through
-                      peak).
-    sample_rate      : samples per second.
-    max_total_states : a safety cap, not a target -- how many states are
-                      found is discovered per machine via recursive binary
-                      splitting (see state_thresholds.
-                      auto_calibrate_states_hierarchical), not forced to a
-                      fixed count. This matters: a single flat clustering
-                      pass is blind to small-but-real structure sitting
-                      next to large-scale structure -- verified on Milling,
-                      whose "off" cluster is actually 3 separate real
-                      states (0.78A/1.09A/1.44A) invisible to a flat fit
-                      because they're statistically swamped by Milling's
-                      huge 2-34A running continuum. Recursive splitting
-                      judges each subset's internal structure only against
-                      its own scale, so it finds structure at every level.
+    signal      : 1-D array of a representative current channel (e.g.
+                 i_avg) from a short baseline recording covering the
+                 machine's normal range of operation (idle through peak).
+    sample_rate : samples per second.
+    n_states    : how many states to resolve. Defaults to 2 (off/on) for
+                 the reasons above; pass more only for exploratory/advanced
+                 use, with the same scrutiny the hierarchical function's
+                 docstring describes.
 
     Returns
     -------
@@ -186,7 +191,7 @@ def auto_calibrate(
         state_window_size_sec = fine_state_window_sec
 
     window_rms = _window_rms(signal, sample_rate, state_window_size_sec)
-    states = auto_calibrate_states_hierarchical(window_rms, max_total_states=max_total_states)
+    states = auto_calibrate_states(window_rms, n_states=n_states)
 
     return {
         "window_size_sec": window_size_sec,

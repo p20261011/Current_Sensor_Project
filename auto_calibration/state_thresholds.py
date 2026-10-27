@@ -51,7 +51,16 @@ from __future__ import annotations
 import numpy as np
 from sklearn.mixture import GaussianMixture
 
+DEFAULT_STATE_LABELS_2 = ["off", "on"]
 DEFAULT_STATE_LABELS_4 = ["off", "idle", "normal", "peak"]
+
+
+def _default_labels(n_states_used: int) -> list[str]:
+    if n_states_used == 2:
+        return DEFAULT_STATE_LABELS_2
+    if n_states_used == 4:
+        return DEFAULT_STATE_LABELS_4
+    return [f"state_{i}" for i in range(n_states_used)]
 
 
 def _boundary(mean_lo: float, std_lo: float, mean_hi: float, std_hi: float) -> float:
@@ -142,11 +151,7 @@ def auto_calibrate_states(
     ]
     well_separated = all(s >= min_separation_score for s in separation_scores)
 
-    labels = (
-        DEFAULT_STATE_LABELS_4
-        if n_states_used == 4
-        else [f"state_{i}" for i in range(n_states_used)]
-    )
+    labels = _default_labels(n_states_used)
 
     return {
         "thresholds": [float(t) for t in thresholds],
@@ -364,11 +369,7 @@ def auto_calibrate_states_hierarchical(
     ]
     well_separated = all(s >= min_separation_score for s in separation_scores) if separation_scores else True
 
-    labels = (
-        DEFAULT_STATE_LABELS_4
-        if n_states_used == 4
-        else [f"state_{i}" for i in range(n_states_used)]
-    )
+    labels = _default_labels(n_states_used)
 
     return {
         "thresholds": [float(t) for t in thresholds],
