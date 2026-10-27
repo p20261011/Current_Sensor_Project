@@ -120,3 +120,85 @@ def classify_signal(signal: np.ndarray, sample_rate: float, calibration: dict) -
     window_size_sec = calibration["state_window_size_sec"]
     window_values = _window_rms(np.asarray(signal, dtype=np.float64), sample_rate, window_size_sec)
     return [classify_value(v, calibration) for v in window_values]
+
+
+def default_debounce_sec(calibration: dict) -> float:
+    """
+    How long a candidate state change should have to persist before it's
+    trusted, for THIS machine.
+
+    Verified necessary on real data: raw per-window classification flickers
+    constantly -- 37% of Milling's state transitions last 5 seconds or less
+    (many just 1 second), which would make a live dashboard unusable.
+
+    But the right amount of debouncing isn't one fixed number -- it depends
+    on whether the machine has a genuine fast repeating work-cycle:
+      - Milling has NO detected cycle (it's job-driven, not cyclic); its
+        brief dips are just noise/micro-pauses within ongoing work, not
+        real idle periods. These should be filtered out.
+      - Conveyer HAS a genuine ~15s cycle where the belt actually, physically
+        stops for ~4s every single cycle -- that's not noise, it's the real
+        intended off state recurring on schedule. Debouncing that away
+        would hide a real, meaningful signal.
+    So: machines with a detected dominant cycle get NO debounce (their fast
+    on/off is real); machines without one get debounced using their own
+    computed "cycle window" (window_size_sec) as the threshold -- that
+    window already represents the timescale below which this specific
+    machine's fluctuations are statistically noise rather than meaningful
+    state, which is exactly the right concept to reuse here.
+    """
+    window_info = calibration.get("window_size_info", {})
+    if window_info.get("method") == "dominant_cycle":
+        return 0.0
+    return float(calibration.get("window_size_sec", 0.0))
+
+
+class DebouncedClassifier:
+    """
+    Stateful wrapper around classify_value(): a candidate state change must
+    persist for `debounce_sec` before it's confirmed and reported, like a
+    thermostat's hysteresis. Call update() once per new reading, in order
+    (this is genuinely stateful/sequential, unlike classify_value()).
+    """
+
+    def __init__(self, calibration: dict, debounce_sec: float | None = None):
+        self.calibration = calibration
+        if debounce_sec is None:
+            debounce_sec = default_debounce_sec(calibration)
+        window_sec = max(calibration.get("state_window_size_sec", 1.0), 1e-9)
+        self.debounce_windows = max(1, round(debounce_sec / window_sec))
+        self.confirmed_index: int | None = None
+        self.candidate_index: int | None = None
+        self.candidate_count = 0
+
+    def update(self, value: float) -> dict:
+        result = classify_value(value, self.calibration)
+        raw_index = result["state_index"]
+
+        if self.confirmed_index is None:
+            self.confirmed_index = raw_index
+            self.candidate_index = raw_index
+            self.candidate_count = 0
+        elif raw_index == self.confirmed_index:
+            self.candidate_index = raw_index
+            self.candidate_count = 0
+        else:
+            if raw_index == self.candidate_index:
+                self.candidate_count += 1
+            else:
+                self.candidate_index = raw_index
+                self.candidate_count = 1
+            if self.candidate_count >= self.debounce_windows:
+                self.confirmed_index = raw_index
+                self.candidate_count = 0
+
+        labels = self.calibration.get("states", {}).get("labels") or []
+        result["raw_state_index"] = raw_index
+        result["raw_state"] = result["state"]
+        result["state_index"] = self.confirmed_index
+        result["state"] = (
+            labels[self.confirmed_index]
+            if self.confirmed_index is not None and self.confirmed_index < len(labels)
+            else None
+        )
+        return result
