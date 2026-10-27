@@ -2,3 +2,9 @@ __pycache__/
 *.pyc
 *.pyo
 .idea/
+
+# Raw Mendeley induction-motor dataset (~150MB, 39 CSVs) -- too large to
+# version-control and freely re-downloadable from
+# https://data.mendeley.com/datasets/gxdd74czwh/1
+data/Current Signature Dataset of Three-Phase Induction Motor under Varying Load Conditions/
+data/Current Signature Dataset of Three-Phase Induction Motor under Varying Load Conditions.zip
