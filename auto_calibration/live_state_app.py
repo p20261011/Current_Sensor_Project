@@ -26,7 +26,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from auto_calibration.calibrate import _window_rms
-from auto_calibration.live_classifier import classify_value
+from auto_calibration.live_classifier import DebouncedClassifier, default_debounce_sec
 from auto_calibration.persistence import list_calibrated_machines, load_calibration
 
 st.set_page_config(page_title="Live Machine State", layout="wide")
@@ -103,8 +103,13 @@ if signal is None:
     st.stop()
 
 window_vals = _window_rms(np.asarray(signal, dtype=np.float64), sample_rate, cfg["state_window_size_sec"])
-results = [classify_value(v, cfg) for v in window_vals]
+debouncer = DebouncedClassifier(cfg)
+results = [debouncer.update(v) for v in window_vals]
 n_windows = len(results)
+st.caption(
+    f"Debounce: {default_debounce_sec(cfg):.1f}s "
+    f"({'no debounce -- this machine has a real fast work-cycle' if default_debounce_sec(cfg) == 0 else 'filtering out state changes shorter than this'})"
+)
 
 if n_windows == 0:
     st.error("This recording is too short to produce even one state window.")
