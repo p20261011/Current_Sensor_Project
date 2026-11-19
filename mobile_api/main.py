@@ -1,52 +1,53 @@
 """
 mobile_api/main.py
-Lightweight FastAPI backend for the Flutter mobile app.
+FastAPI backend for the Flutter mobile app's live-state view.
 
-Wraps the same milling/* modules app.py already uses, decoupled from
-Streamlit, so the Streamlit dashboard and the mobile app share one source
-of truth for data processing instead of two separate implementations.
+Wraps the same auto_calibration/* modules the live_state_app.py Streamlit
+app uses, decoupled from Streamlit, so the web confirmation UI and the
+mobile app share one source of truth for calibration + classification
+instead of two separate implementations.
 
-Scope for this first version (deliberately minimal, matches the "basic app,
-static data is fine for now" MVP):
-  - One machine (Milling Machine).
-  - Default thresholds / default window size only — no per-request threshold
-    overrides yet (that can be added the same way app.py's sidebar does it,
-    once the app needs it).
-  - Results are computed once and cached in memory for the life of the
-    process, not recomputed per request.
+Scope (per the "phone shows live state only" product decision): calibration
+itself stays a one-time web/admin task done via
+auto_calibration/calibration_app.py. This API only serves already-saved
+calibrations. Two ways to feed it readings:
+  - REPLAY (/api/machines/...): walks a machine's own saved baseline
+    recording through its calibration -- the same thing live_state_app.py
+    does, just over HTTP instead of in-process.
+  - LIVE (/api/live/...): a real sensor (e.g. an ESP32 + CT clamp on a
+    physical bulb circuit) POSTs one reading at a time as it happens; this
+    API classifies each reading through the SAME saved calibration via a
+    persistent DebouncedClassifier, so flipping the real switch on/off
+    shows up as a live state change in the app.
 
 Run:
     .venv/bin/uvicorn mobile_api.main:app --reload --host 0.0.0.0 --port 8000
 
 Then, from a phone on the same Wi-Fi network as this machine, the app can
 reach it at http://<this-machine's-LAN-IP>:8000 (an Android emulator on the
-same machine uses http://10.0.2.2:8000 instead of localhost).
+same machine uses http://10.0.2.2:8000 instead of localhost). A live sensor
+(e.g. an ESP32) is a separate physical device on the network and must use
+that same LAN IP too -- 10.0.2.2 only means anything to the emulator.
 """
 
 from __future__ import annotations
 
 import sys
+import time
+from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import pandas as pd
-from fastapi import FastAPI
+import numpy as np
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
-from milling.data_loader import load_data, get_sample_rate
-from milling.windowing import generate_windows, get_window_timestamps
-from milling.fft_analysis import batch_compute_fft
-from milling.validation import validate_window, validate_dataset
-from milling.validation import DEFAULT_THRESHOLDS as VAL_THRESHOLDS
-from milling.feature_engineering import compute_features
-from milling.rag_classifier import classify
-from milling.rag_classifier import DEFAULT_THRESHOLDS as RAG_THRESHOLDS
-
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-MILLING_CSV = DATA_DIR / "milling_machine" / "selec_em4m_datalog (1).csv"
-WINDOW_SIZE_SEC = 20   # matches MACHINE_META["milling"]["default_ws"] in app.py
-MAX_WINDOWS = 1000     # matches MAX_WINDOWS in app.py
+from auto_calibration.calibrate import _window_rms
+from auto_calibration.live_classifier import DebouncedClassifier, default_debounce_sec
+from auto_calibration.persistence import list_calibrated_machines, load_calibration
+from auto_calibration.presets import MACHINE_PRESETS, load_signal
 
 app = FastAPI(title="Current Sensor Mobile API")
 app.add_middleware(
@@ -56,119 +57,235 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_cache: dict = {}
+# Keyed by machine_id -> {"cfg": calibration dict, "window_vals": np.ndarray,
+# "results": list[dict]}. Computed once per machine on first request and
+# kept for the life of the process, same pattern the old single-machine
+# _cache used.
+_machine_cache: dict[str, dict] = {}
 
 
-def _ensure_pipeline() -> None:
-    """Run the Milling pipeline once and cache the results."""
-    if _cache:
-        return
+def _off_gap_warning(cfg: dict, window_vals: np.ndarray) -> str | None:
+    """
+    Same honesty check calibration_app.py shows on the web: when the states
+    aren't well separated, is the "off" cluster at least near the
+    recording's real minimum (a borderline split) or nowhere close to it (a
+    sign the machine was never actually off during the baseline)?
+    """
+    states = cfg["states"]
+    if states["well_separated"]:
+        return None
 
-    df = load_data(MILLING_CSV)
-    sr = get_sample_rate(df)
+    global_min = float(window_vals.min())
+    global_max = float(window_vals.max())
+    lowest_mean = states["cluster_means"][0]
+    off_gap_fraction = (lowest_mean - global_min) / max(global_max - global_min, 1e-9)
+    worst_sep = min(states["separation_scores"]) if states["separation_scores"] else 0.0
 
-    windows = generate_windows(df, window_size_sec=WINDOW_SIZE_SEC, overlap=0.5, sample_rate=sr)
-    if len(windows) > MAX_WINDOWS:
-        step = len(windows) // MAX_WINDOWS
-        windows = windows[::step]
-
-    fft_cache = batch_compute_fft(windows, sample_rate=sr)
-    features = [compute_features(w.data, f) for w, f in zip(windows, fft_cache)]
-    val_results = [validate_window(w.data, thresholds=VAL_THRESHOLDS) for w in windows]
-    dataset_val = validate_dataset(windows, thresholds=VAL_THRESHOLDS)
-    states = [classify(f, thresholds=RAG_THRESHOLDS).state for f in features]
-    win_centres = get_window_timestamps(windows)
-
-    _cache.update(
-        df=df,
-        windows=windows,
-        features=features,
-        val_results=val_results,
-        dataset_val=dataset_val,
-        states=states,
-        win_centres=win_centres,
+    if off_gap_fraction > 0.3:
+        return (
+            f"No reliable off/idle state found in this recording. The signal ranged "
+            f"{global_min:.2f}A to {global_max:.2f}A, but the best candidate 'off' level "
+            f"({lowest_mean:.2f}A) is nowhere near the recording's own minimum -- separation "
+            f"score {worst_sep:.2f}, need at least 1.0 to trust a split. This almost always "
+            f"means the machine never actually powered off during this baseline recording. "
+            f"Don't trust these states as real -- record a longer baseline that includes a "
+            f"genuine off period, or treat this machine as a single always-on state."
+        )
+    return (
+        "This machine's states aren't all cleanly separated -- some boundaries are "
+        "low-confidence (being honest about it, not forcing a clean answer that isn't "
+        "really there)."
     )
+
+
+def _ensure_machine(machine_id: str) -> dict:
+    if machine_id in _machine_cache:
+        return _machine_cache[machine_id]
+
+    if machine_id not in list_calibrated_machines():
+        raise HTTPException(status_code=404, detail=f"'{machine_id}' has not been calibrated yet.")
+    if machine_id not in MACHINE_PRESETS:
+        raise HTTPException(status_code=404, detail=f"No recording source known for '{machine_id}'.")
+
+    cfg = load_calibration(machine_id)
+    signal, sample_rate = load_signal(machine_id)
+    window_vals = _window_rms(np.asarray(signal, dtype=np.float64), sample_rate, cfg["state_window_size_sec"])
+
+    debouncer = DebouncedClassifier(cfg)
+    results = [debouncer.update(v) for v in window_vals]
+
+    state_window_size_sec = cfg["state_window_size_sec"]
+    labels = cfg["states"]["labels"]
+    counts = [0] * len(labels)
+    for r in results:
+        idx = r["state_index"]
+        if idx is not None and 0 <= idx < len(counts):
+            counts[idx] += 1
+    state_durations_sec = {label: count * state_window_size_sec for label, count in zip(labels, counts)}
+
+    entry = {
+        "cfg": cfg,
+        "window_vals": window_vals,
+        "results": results,
+        "state_durations_sec": state_durations_sec,
+    }
+    _machine_cache[machine_id] = entry
+    return entry
 
 
 @app.get("/api/machines")
 def list_machines():
-    return [{"id": "milling", "label": "Milling Machine"}]
+    out = []
+    for machine_id in list_calibrated_machines():
+        if machine_id not in MACHINE_PRESETS:
+            continue
+        entry = _ensure_machine(machine_id)
+        cfg = entry["cfg"]
+        out.append(
+            {
+                "id": machine_id,
+                "label": MACHINE_PRESETS[machine_id]["label"],
+                "labels": cfg["states"]["labels"],
+                "well_separated": cfg["states"]["well_separated"],
+                "warning": _off_gap_warning(cfg, entry["window_vals"]),
+            }
+        )
+    return out
 
 
-@app.get("/api/milling/overview")
-def milling_overview():
-    _ensure_pipeline()
-    states = _cache["states"]
-    dataset_val = _cache["dataset_val"]
+@app.get("/api/machines/{machine_id}/live_state")
+def live_state(machine_id: str, center: int = 0, radius: int = 300):
+    entry = _ensure_machine(machine_id)
+    cfg = entry["cfg"]
+    results = entry["results"]
+    total = len(results)
 
-    counts: dict[str, int] = {}
-    for s in states:
-        counts[s] = counts.get(s, 0) + 1
+    if total == 0:
+        raise HTTPException(status_code=422, detail="This recording is too short to produce even one state window.")
+
+    center = max(0, min(center, total - 1))
+    lo = max(0, center - radius)
+    hi = min(total, center + radius + 1)
+
+    points = [
+        {
+            "index": i,
+            "value": r["value"],
+            "state": r["state"],
+            "state_index": r["state_index"],
+            "confidence": r["confidence"],
+            "is_anomaly": r["is_anomaly"],
+        }
+        for i, r in enumerate(results[lo:hi], start=lo)
+    ]
 
     return {
-        "is_dataset_valid": dataset_val.is_dataset_valid,
-        "valid_pct": round(dataset_val.valid_pct, 1),
-        "total_windows": len(states),
-        "state_counts": counts,
-        "latest_state": states[-1] if states else None,
-        "latest_timestamp": str(_cache["win_centres"][-1]) if len(_cache["win_centres"]) else None,
+        "total_windows": total,
+        "state_window_size_sec": cfg["state_window_size_sec"],
+        "debounce_sec": default_debounce_sec(cfg),
+        "labels": cfg["states"]["labels"],
+        "well_separated": cfg["states"]["well_separated"],
+        "warning": _off_gap_warning(cfg, entry["window_vals"]),
+        "state_durations_sec": entry["state_durations_sec"],
+        "points": points,
     }
 
 
-@app.get("/api/milling/timeseries")
-def milling_timeseries(minutes: int = 30, skip_seconds: int = 30):
+# ─── LIVE ingestion (real sensor, one reading at a time) ────────────────────
+#
+# A live session reuses a machine's EXISTING saved calibration (it does not
+# relearn thresholds from the live stream -- that would need its own
+# baseline recording and confirmation step, same as any other machine). It
+# just classifies each incoming reading through the same DebouncedClassifier
+# machinery as the replay endpoints, kept alive across requests so debounce
+# state (and running state-duration totals) persist for the whole session.
+
+_LIVE_HISTORY_MAXLEN = 3600  # ~1 hour at 1 reading/sec
+
+
+class _LiveSession:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.classifier = DebouncedClassifier(cfg)
+        self.history: deque = deque(maxlen=_LIVE_HISTORY_MAXLEN)
+        self.state_durations_sec: dict[str, float] = {label: 0.0 for label in cfg["states"]["labels"]}
+        self.last_ts: float | None = None
+        self.last_label: str | None = None
+        self.next_index = 0
+
+
+_live_sessions: dict[str, _LiveSession] = {}
+
+
+class LiveReading(BaseModel):
+    value: float
+
+
+def _live_cfg(machine_id: str) -> dict:
+    if machine_id not in list_calibrated_machines():
+        raise HTTPException(status_code=404, detail=f"'{machine_id}' has not been calibrated yet.")
+    return load_calibration(machine_id)
+
+
+def _get_live_session(machine_id: str) -> _LiveSession:
+    session = _live_sessions.get(machine_id)
+    if session is None:
+        session = _LiveSession(_live_cfg(machine_id))
+        _live_sessions[machine_id] = session
+    return session
+
+
+@app.post("/api/live/{machine_id}/ingest")
+def live_ingest(machine_id: str, reading: LiveReading):
     """
-    Raw I1/I2/I3/I_avg samples for the last `minutes` of the dataset.
-
-    Drops the first `skip_seconds` of whatever window this returns, since a
-    motor/spindle startup draws a brief, large inrush current that otherwise
-    dominates the chart's Y-axis scale and makes the actual steady-running
-    current look like a flat line by comparison.
+    Called by the sensor (e.g. an ESP32) once per reading. Classifies the
+    value against the machine's saved calibration and returns the
+    (debounced) confirmed state for that reading.
     """
-    _ensure_pipeline()
-    df = _cache["df"]
-    end_ts = df["timestamp"].iloc[-1]
-    start_ts = end_ts - pd.Timedelta(minutes=minutes)
-    view = df[(df["timestamp"] >= start_ts) & (df["timestamp"] <= end_ts)]
+    session = _get_live_session(machine_id)
+    now = time.time()
 
-    if len(view) and skip_seconds > 0:
-        trimmed_start = view["timestamp"].iloc[0] + pd.Timedelta(seconds=skip_seconds)
-        view = view[view["timestamp"] >= trimmed_start]
+    if session.last_ts is not None and session.last_label is not None:
+        elapsed = max(0.0, now - session.last_ts)
+        session.state_durations_sec[session.last_label] = (
+            session.state_durations_sec.get(session.last_label, 0.0) + elapsed
+        )
 
-    return [
-        {
-            "timestamp": row.timestamp.isoformat(),
-            "i1": float(row.i1),
-            "i2": float(row.i2),
-            "i3": float(row.i3),
-            "i_avg": float(row.i_avg),
-        }
-        for row in view.itertuples()
-    ]
+    result = session.classifier.update(reading.value)
+    point = {
+        "index": session.next_index,
+        "timestamp": now,
+        "value": result["value"],
+        "state": result["state"],
+        "state_index": result["state_index"],
+        "confidence": result["confidence"],
+        "is_anomaly": result["is_anomaly"],
+    }
+    session.history.append(point)
+    session.next_index += 1
+    session.last_ts = now
+    session.last_label = result["state"]
+
+    return point
 
 
-@app.get("/api/milling/states")
-def milling_states():
-    """
-    Per-window load state (OFF/IDLE/NORMAL/PEAK) and RMS current, across the
-    ENTIRE dataset (not just a recent slice) — one entry per 20s analysis
-    window, ~1005 total. This is the "whole history" view: small enough to
-    send in one response, unlike the 110k+ raw samples.
-    """
-    _ensure_pipeline()
-    windows = _cache["windows"]
-    features = _cache["features"]
-    states = _cache["states"]
-    win_centres = _cache["win_centres"]
+@app.post("/api/live/{machine_id}/reset")
+def live_reset(machine_id: str):
+    """Start a fresh live session: clears history, duration totals, and debounce state."""
+    _live_sessions[machine_id] = _LiveSession(_live_cfg(machine_id))
+    return {"status": "reset"}
 
-    return [
-        {
-            "index": i,
-            "start_time": w.start_time.isoformat(),
-            "end_time": w.end_time.isoformat(),
-            "centre": pd.Timestamp(c).isoformat(),
-            "state": s,
-            "rms_i_avg": round(float(f.rms_i_avg), 4),
-        }
-        for i, (w, s, c, f) in enumerate(zip(windows, states, win_centres, features))
-    ]
+
+@app.get("/api/live/{machine_id}/tail")
+def live_tail(machine_id: str, n: int = 300):
+    """Polled by the app: the most recent `n` live readings plus running totals."""
+    session = _get_live_session(machine_id)
+    points = list(session.history)[-n:]
+    return {
+        "labels": session.cfg["states"]["labels"],
+        "well_separated": session.cfg["states"]["well_separated"],
+        "current_state": session.last_label,
+        "has_readings": session.last_ts is not None,
+        "state_durations_sec": session.state_durations_sec,
+        "points": points,
+    }

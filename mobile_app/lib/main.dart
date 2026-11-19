@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 
-import 'history_page.dart';
-import 'overview_page.dart';
-import 'timeseries_page.dart';
+import 'machine_list_page.dart';
 
 void main() {
   runApp(const MyApp());
@@ -15,43 +13,27 @@ class MyApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Current Sensor',
-      theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple)),
-      home: const HomeShell(),
-    );
-  }
-}
-
-class HomeShell extends StatefulWidget {
-  const HomeShell({super.key});
-
-  @override
-  State<HomeShell> createState() => _HomeShellState();
-}
-
-class _HomeShellState extends State<HomeShell> {
-  int _index = 0;
-
-  static const _pages = [OverviewPage(), TimeseriesPage(), HistoryPage()];
-  static const _titles = [
-    'Milling — Overview',
-    'Milling — Time Series',
-    'Milling — Full History',
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(_titles[_index])),
-      body: _pages[_index],
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _index,
-        onDestinationSelected: (i) => setState(() => _index = i),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.dashboard), label: 'Overview'),
-          NavigationDestination(icon: Icon(Icons.show_chart), label: 'Time Series'),
-          NavigationDestination(icon: Icon(Icons.history), label: 'History'),
-        ],
+      theme: ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF0E7C7B),
+          brightness: Brightness.light,
+        ),
+        scaffoldBackgroundColor: const Color(0xFFF4F7F6),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Color(0xFF14213D),
+          foregroundColor: Colors.white,
+          elevation: 0,
+          centerTitle: false,
+        ),
+        cardTheme: CardThemeData(
+          elevation: 0,
+          color: Colors.white,
+          margin: const EdgeInsets.only(bottom: 12),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        ),
       ),
+      home: const MachineListPage(),
     );
   }
 }

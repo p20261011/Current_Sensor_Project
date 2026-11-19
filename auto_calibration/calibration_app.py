@@ -27,6 +27,7 @@ import streamlit as st
 
 from auto_calibration.calibrate import auto_calibrate
 from auto_calibration.persistence import list_calibrated_machines, load_calibration, save_calibration
+from auto_calibration.presets import MACHINE_PRESETS, load_signal
 
 st.set_page_config(page_title="Machine Calibration", layout="wide")
 st.title("Machine Calibration")
@@ -36,15 +37,6 @@ st.caption(
     "operating states on its own -- you just confirm/rename them."
 )
 
-# ── Known test machines (for trying this against real project data) ───────
-PRESETS = {
-    "Milling": ("data/milling_machine", "milling"),
-    "Robo": ("data/robo/selec_em4m_datalog_robo_20260416.csv", "robo"),
-    "MV Conveyer (Cyclic Run)": ("data/mv_conveyor_updated_data/Cyclic_Run_MV_Conveyer.csv", "mv_conveyer_cyclic"),
-    "MV Conveyer (Stop and Run)": ("data/mv_conveyor_updated_data/Stop_and_Run_MV_Conveyer.csv", "mv_conveyer_stoprun"),
-    "Wave Soldering": ("data/Current Data Final - Soldering Furnace - Sheet1.csv", "wave_soldering"),
-}
-
 source_mode = st.radio("Data source", ["Pick a known test machine", "Upload a CSV"], horizontal=True)
 
 signal = None
@@ -52,25 +44,10 @@ sample_rate = None
 default_machine_id = ""
 
 if source_mode == "Pick a known test machine":
-    choice = st.selectbox("Machine", list(PRESETS.keys()))
-    path, default_machine_id = PRESETS[choice]
-
-    if choice == "Milling":
-        from milling.data_loader import load_data
-        df = load_data(path)
-    elif choice == "Robo":
-        from robo.data_loader import load_data
-        df = load_data(path)
-    elif choice.startswith("MV Conveyer"):
-        from mv_conveyer.data_loader import load_data
-        df = load_data(path)
-    else:
-        from wave_soldering.data_loader import load_data
-        df = load_data(path)
-
-    signal = df["i_avg"].to_numpy()
-    diffs = df["timestamp"].diff().dropna().dt.total_seconds()
-    sample_rate = 1.0 / diffs.median()
+    machine_choices = {preset["label"]: mid for mid, preset in MACHINE_PRESETS.items()}
+    choice = st.selectbox("Machine", list(machine_choices.keys()))
+    default_machine_id = machine_choices[choice]
+    signal, sample_rate = load_signal(default_machine_id)
 
 else:
     uploaded = st.file_uploader("CSV file", type=["csv"])

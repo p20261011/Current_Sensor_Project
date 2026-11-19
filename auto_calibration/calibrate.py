@@ -67,7 +67,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .state_thresholds import auto_calibrate_states
+from .state_thresholds import auto_calibrate_states, auto_calibrate_states_off_idle_load
 from .window_size import auto_window_size
 
 
@@ -138,7 +138,15 @@ def auto_calibrate(
     n_states    : how many states to resolve. Defaults to 2 (off/on) for
                  the reasons above; pass more only for exploratory/advanced
                  use, with the same scrutiny the hierarchical function's
-                 docstring describes.
+                 docstring describes. n_states=3 is a special case, NOT a
+                 flat 3-component GMM: it calls
+                 auto_calibrate_states_off_idle_load, which isolates OFF as
+                 a hard current floor first (same fix _zero_floor_split
+                 applies for n_states=2) and only clusters the remaining
+                 "running" values into idle/load -- for machines (e.g. an
+                 induction motor, a load-bank test rig) whose off state is
+                 a true zero but whose "on" time itself has two genuinely
+                 different levels.
 
     Returns
     -------
@@ -191,7 +199,10 @@ def auto_calibrate(
         state_window_size_sec = fine_state_window_sec
 
     window_rms = _window_rms(signal, sample_rate, state_window_size_sec)
-    states = auto_calibrate_states(window_rms, n_states=n_states)
+    if n_states == 3:
+        states = auto_calibrate_states_off_idle_load(window_rms)
+    else:
+        states = auto_calibrate_states(window_rms, n_states=n_states)
 
     return {
         "window_size_sec": window_size_sec,

@@ -52,6 +52,7 @@ import numpy as np
 from sklearn.mixture import GaussianMixture
 
 DEFAULT_STATE_LABELS_2 = ["off", "on"]
+DEFAULT_STATE_LABELS_3 = ["off", "idle", "load"]
 DEFAULT_STATE_LABELS_4 = ["off", "idle", "normal", "peak"]
 
 
@@ -68,6 +69,110 @@ def _boundary(mean_lo: float, std_lo: float, mean_hi: float, std_hi: float) -> f
     std_lo = max(std_lo, 1e-9)
     std_hi = max(std_hi, 1e-9)
     return (mean_lo * std_hi + mean_hi * std_lo) / (std_lo + std_hi)
+
+
+def _off_mask(values: np.ndarray, min_windows_per_state: int) -> np.ndarray | None:
+    """
+    Boolean mask of windows sitting in a genuine, physical OFF floor
+    (current reads exactly/near 0), or None when no such floor exists in
+    this recording -- shared by both _zero_floor_split (off/on) and
+    auto_calibrate_states_off_idle_load (off/idle/load), since "is this
+    machine truly off right now" is the same physical question either way.
+
+    Returns None unless BOTH hold -- each guards against a real false
+    positive found while testing this against every existing machine:
+      - The low readings are near ABSOLUTE zero, not merely low relative to
+        this one recording's own range. Robo's idle baseline sits at
+        ~0.07A out of a ~0.14A max (a real nonzero idle draw, confirmed in
+        robo/data_loader.py's own docstring) -- "low for this dataset" is
+        not the same claim as "physically off," so a purely relative
+        threshold would wrongly fire there too.
+      - The near-zero windows form one dominant, SUSTAINED block rather
+        than many brief scattered dips. A continuously sweeping machine
+        (Wave Soldering) grazes near its own minimum once per cycle,
+        which looks identical to "some low values exist" but is NOT a
+        real off period -- confirmed on Wave Soldering: its near-minimum
+        windows land in 9 separate scattered runs, not one.
+    """
+    rng = float(values.max() - values.min())
+    if rng <= 0:
+        return None
+
+    global_min = float(values.min())
+    global_max = float(values.max())
+    if global_min > 0.1 * max(global_max, 1e-9):
+        return None
+
+    zero_atol = global_min + 0.02 * rng
+    is_zero = values <= zero_atol
+    n_zero = int(is_zero.sum())
+    n_on = len(values) - n_zero
+    if n_zero < min_windows_per_state or n_on < min_windows_per_state:
+        return None
+
+    longest_run = 0
+    current_run = 0
+    for flag in is_zero:
+        if flag:
+            current_run += 1
+            longest_run = max(longest_run, current_run)
+        else:
+            current_run = 0
+    if longest_run / n_zero < 0.8:
+        return None
+
+    return is_zero
+
+
+def _zero_floor_split(
+    values: np.ndarray,
+    min_windows_per_state: int,
+    min_separation_score: float,
+) -> dict | None:
+    """
+    Dedicated off/on split for machines whose OFF state is a hard floor
+    (current reads exactly/near 0) while ON spans a wide, varying range --
+    e.g. a load bank that's switched between several different draws, so
+    "on" has no single characteristic level at all.
+
+    A plain 2-component GMM fit BY MAGNITUDE can misplace this boundary:
+    confirmed on a current-transformer recording whose "on" loads ranged
+    roughly 4-20A with a genuine 0A tail -- GMM's lowest-mean cluster
+    absorbed the low/mid "on" loads together with the real zeros (91%
+    weight, mean ~6.7A) instead of isolating the true floor, because a
+    free GMM fit optimizes for compact clusters, and "0A, plus everything
+    from 4 to 10A" happened to be a tighter blob than "0 alone" was next to
+    the huge overall spread. Since OFF here only ever physically means
+    exactly/near zero, split directly on that floor instead of trusting
+    the GMM's freeform magnitude clustering. See _off_mask for exactly
+    when this is (and isn't) trusted.
+    """
+    is_zero = _off_mask(values, min_windows_per_state)
+    if is_zero is None:
+        return None
+
+    zero_vals = values[is_zero]
+    on_vals = values[~is_zero]
+
+    zero_mean, zero_std = float(zero_vals.mean()), max(float(zero_vals.std()), 1e-6)
+    on_mean, on_std = float(on_vals.mean()), max(float(on_vals.std()), 1e-6)
+    if on_mean <= zero_mean:
+        return None
+
+    separation = (on_mean - zero_mean) / (zero_std + on_std + 1e-9)
+    threshold = _boundary(zero_mean, zero_std, on_mean, on_std)
+
+    return {
+        "thresholds": [float(threshold)],
+        "cluster_means": [zero_mean, on_mean],
+        "cluster_stds": [zero_std, on_std],
+        "cluster_weights": [len(zero_vals) / len(values), len(on_vals) / len(values)],
+        "separation_scores": [float(separation)],
+        "well_separated": separation >= min_separation_score,
+        "n_states_used": 2,
+        "labels": DEFAULT_STATE_LABELS_2,
+        "method": "zero_floor",
+    }
 
 
 def auto_calibrate_states(
@@ -153,6 +258,19 @@ def auto_calibrate_states(
 
     labels = _default_labels(n_states_used)
 
+    if n_states_used == 2:
+        # Is the GMM's "off" cluster actually anchored near the recording's
+        # real floor? If not, this isn't a genuine off/on split -- see
+        # _zero_floor_split's docstring. Only override when a real zero-floor
+        # split both exists AND is itself well-separated, so a machine with
+        # no real off period at all (e.g. a continuous sweep) still falls
+        # through to the honest "not well separated" GMM answer.
+        off_gap_fraction = (means[0] - values.min()) / max(values.max() - values.min(), 1e-9)
+        if off_gap_fraction > 0.3:
+            alt = _zero_floor_split(values, min_windows_per_state, min_separation_score)
+            if alt is not None and alt["well_separated"]:
+                return alt
+
     return {
         "thresholds": [float(t) for t in thresholds],
         "cluster_means": [float(m) for m in means],
@@ -163,6 +281,120 @@ def auto_calibrate_states(
         "n_states_used": n_states_used,
         "labels": labels,
         "method": "gmm",
+    }
+
+
+def auto_calibrate_states_off_idle_load(
+    window_values: np.ndarray,
+    min_separation_score: float = 1.0,
+    min_windows_per_state: int = 5,
+    random_state: int = 0,
+) -> dict:
+    """
+    Dedicated 3-state split for machines whose OFF state is a hard current
+    floor (see _off_mask) but whose "running" time further splits into two
+    meaningfully different levels -- e.g. an induction motor idling with no
+    mechanical load vs actually driving one, or a current-transformer test
+    rig switching between a lighter and heavier load bank. Plain
+    auto_calibrate_states(n_states=3) would cluster by magnitude across the
+    WHOLE signal including the zeros, which has exactly the same failure
+    mode _zero_floor_split was built to fix (see its docstring) -- so this
+    isolates OFF the same way first, then only clusters the remaining
+    "running" values into idle/load.
+
+    Falls back to a plain 2-state off/on split (or, if there's no genuine
+    off floor at all, a plain 2-state GMM over everything) when there isn't
+    enough "running" data to support a trustworthy idle/load split --
+    always returns a *usable* result, same policy as the rest of this
+    module, honestly reporting fewer states via n_states_used rather than
+    forcing a 3-way split that isn't really there.
+    """
+    values = np.asarray(window_values, dtype=np.float64)
+    values = values[np.isfinite(values)]
+    n = len(values)
+
+    if n < 2 * min_windows_per_state:
+        return {
+            "thresholds": [],
+            "cluster_means": [],
+            "cluster_stds": [],
+            "cluster_weights": [],
+            "separation_scores": [],
+            "well_separated": False,
+            "n_states_used": 0,
+            "labels": [],
+            "method": "insufficient_data",
+        }
+
+    is_off = _off_mask(values, min_windows_per_state)
+    if is_off is None:
+        # No genuine off floor in this recording at all -- fall back to the
+        # ordinary flat 2-state GMM (still honestly flags well_separated).
+        return auto_calibrate_states(
+            values, n_states=2, min_separation_score=min_separation_score,
+            min_windows_per_state=min_windows_per_state, random_state=random_state,
+        )
+
+    off_vals = values[is_off]
+    on_vals = values[~is_off]
+    off_mean, off_std = float(off_vals.mean()), max(float(off_vals.std()), 1e-6)
+
+    if len(on_vals) < 2 * min_windows_per_state:
+        # Not enough "running" data to also split into idle/load -- a
+        # trustworthy off/on split is still better than forcing a fake 3-way.
+        on_mean, on_std = float(on_vals.mean()), max(float(on_vals.std()), 1e-6)
+        sep = (on_mean - off_mean) / (off_std + on_std + 1e-9)
+        return {
+            "thresholds": [_boundary(off_mean, off_std, on_mean, on_std)],
+            "cluster_means": [off_mean, on_mean],
+            "cluster_stds": [off_std, on_std],
+            "cluster_weights": [len(off_vals) / n, len(on_vals) / n],
+            "separation_scores": [float(sep)],
+            "well_separated": sep >= min_separation_score,
+            "n_states_used": 2,
+            "labels": DEFAULT_STATE_LABELS_2,
+            "method": "zero_floor",
+        }
+
+    sub = auto_calibrate_states(
+        on_vals, n_states=2, min_separation_score=min_separation_score,
+        min_windows_per_state=min_windows_per_state, random_state=random_state,
+    )
+    if sub["n_states_used"] < 2:
+        # "Running" values don't themselves split into idle/load -- same
+        # off/on fallback as the "not enough on data" branch above.
+        on_mean, on_std = float(on_vals.mean()), max(float(on_vals.std()), 1e-6)
+        sep = (on_mean - off_mean) / (off_std + on_std + 1e-9)
+        return {
+            "thresholds": [_boundary(off_mean, off_std, on_mean, on_std)],
+            "cluster_means": [off_mean, on_mean],
+            "cluster_stds": [off_std, on_std],
+            "cluster_weights": [len(off_vals) / n, len(on_vals) / n],
+            "separation_scores": [float(sep)],
+            "well_separated": sep >= min_separation_score,
+            "n_states_used": 2,
+            "labels": DEFAULT_STATE_LABELS_2,
+            "method": "zero_floor",
+        }
+
+    idle_mean, load_mean = sub["cluster_means"]
+    idle_std, load_std = sub["cluster_stds"]
+    idle_weight, load_weight = sub["cluster_weights"]
+
+    off_idle_sep = (idle_mean - off_mean) / (off_std + idle_std + 1e-9)
+    idle_load_sep = sub["separation_scores"][0]
+    on_fraction = len(on_vals) / n
+
+    return {
+        "thresholds": [_boundary(off_mean, off_std, idle_mean, idle_std), sub["thresholds"][0]],
+        "cluster_means": [off_mean, idle_mean, load_mean],
+        "cluster_stds": [off_std, idle_std, load_std],
+        "cluster_weights": [len(off_vals) / n, idle_weight * on_fraction, load_weight * on_fraction],
+        "separation_scores": [float(off_idle_sep), float(idle_load_sep)],
+        "well_separated": off_idle_sep >= min_separation_score and idle_load_sep >= min_separation_score,
+        "n_states_used": 3,
+        "labels": DEFAULT_STATE_LABELS_3,
+        "method": "zero_floor_gmm",
     }
 
 

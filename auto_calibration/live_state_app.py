@@ -28,6 +28,7 @@ import streamlit as st
 from auto_calibration.calibrate import _window_rms
 from auto_calibration.live_classifier import DebouncedClassifier, default_debounce_sec
 from auto_calibration.persistence import list_calibrated_machines, load_calibration
+from auto_calibration.presets import MACHINE_PRESETS, load_signal
 
 st.set_page_config(page_title="Live Machine State", layout="wide")
 st.title("Live Machine State")
@@ -60,36 +61,14 @@ labels = states["labels"]
 n_states = states["n_states_used"]
 colors = {i: PALETTE[i % len(PALETTE)] for i in range(n_states)}
 
-PRESETS = {
-    "Milling": ("data/milling_machine", "milling"),
-    "Robo": ("data/robo/selec_em4m_datalog_robo_20260416.csv", "robo"),
-    "MV Conveyer (Cyclic Run)": ("data/mv_conveyor_updated_data/Cyclic_Run_MV_Conveyer.csv", "mv_conveyer_cyclic"),
-    "MV Conveyer (Stop and Run)": ("data/mv_conveyor_updated_data/Stop_and_Run_MV_Conveyer.csv", "mv_conveyer_stoprun"),
-    "Wave Soldering": ("data/Current Data Final - Soldering Furnace - Sheet1.csv", "wave_soldering"),
-}
-
 st.caption(f"Calibrated states: {', '.join(labels)}")
 source_mode = st.radio("Data to replay", ["Pick a known test machine", "Upload a CSV"], horizontal=True)
 
 signal, sample_rate = None, None
 if source_mode == "Pick a known test machine":
-    choice = st.selectbox("Recording", list(PRESETS.keys()))
-    path, _ = PRESETS[choice]
-    if choice == "Milling":
-        from milling.data_loader import load_data
-        df = load_data(path)
-    elif choice == "Robo":
-        from robo.data_loader import load_data
-        df = load_data(path)
-    elif choice.startswith("MV Conveyer"):
-        from mv_conveyer.data_loader import load_data
-        df = load_data(path)
-    else:
-        from wave_soldering.data_loader import load_data
-        df = load_data(path)
-    signal = df["i_avg"].to_numpy()
-    diffs = df["timestamp"].diff().dropna().dt.total_seconds()
-    sample_rate = 1.0 / diffs.median()
+    machine_choices = {preset["label"]: mid for mid, preset in MACHINE_PRESETS.items()}
+    choice = st.selectbox("Recording", list(machine_choices.keys()))
+    signal, sample_rate = load_signal(machine_choices[choice])
 else:
     uploaded = st.file_uploader("CSV file", type=["csv"])
     if uploaded is not None:
