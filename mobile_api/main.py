@@ -64,6 +64,23 @@ app.add_middleware(
 _machine_cache: dict[str, dict] = {}
 
 
+def _debounce_sec(cfg: dict) -> float:
+    """
+    A machine's calibration can carry an explicit "debounce_sec_override"
+    (set manually during onboarding, e.g. cnc_machine's 0.0) for the rare
+    case where the generic rule in default_debounce_sec() doesn't fit --
+    confirmed necessary on cnc_machine, whose "peak" state is always a
+    single brief reading (never more than ~32 min) while the generic rule
+    requires ~2.7 hours of persistence, which would make "peak" unreachable
+    in the live view. Every other machine has no override key and falls
+    through to the same default_debounce_sec() behavior as before.
+    """
+    override = cfg.get("debounce_sec_override")
+    if override is not None:
+        return float(override)
+    return default_debounce_sec(cfg)
+
+
 def _off_gap_warning(cfg: dict, window_vals: np.ndarray) -> str | None:
     """
     Same honesty check calibration_app.py shows on the web: when the states
@@ -120,7 +137,7 @@ def _ensure_machine(machine_id: str) -> dict:
     n_chunks = len(window_vals)
     window_timestamps = timestamps[: n_chunks * chunk_len : chunk_len][:n_chunks]
 
-    debouncer = DebouncedClassifier(cfg)
+    debouncer = DebouncedClassifier(cfg, debounce_sec=_debounce_sec(cfg))
     results = [debouncer.update(v) for v in window_vals]
 
     labels = cfg["states"]["labels"]
@@ -235,7 +252,7 @@ def live_state(machine_id: str, center: int = 0, radius: int = 300):
     return {
         "total_windows": total,
         "state_window_size_sec": cfg["state_window_size_sec"],
-        "debounce_sec": default_debounce_sec(cfg),
+        "debounce_sec": _debounce_sec(cfg),
         "labels": cfg["states"]["labels"],
         "well_separated": cfg["states"]["well_separated"],
         "warning": _off_gap_warning(cfg, entry["window_vals"]),
@@ -259,7 +276,7 @@ _LIVE_HISTORY_MAXLEN = 3600  # ~1 hour at 1 reading/sec
 class _LiveSession:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        self.classifier = DebouncedClassifier(cfg)
+        self.classifier = DebouncedClassifier(cfg, debounce_sec=_debounce_sec(cfg))
         self.history: deque = deque(maxlen=_LIVE_HISTORY_MAXLEN)
         self.state_durations_sec: dict[str, float] = {label: 0.0 for label in cfg["states"]["labels"]}
         self.last_ts: float | None = None

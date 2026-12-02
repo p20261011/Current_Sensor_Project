@@ -192,7 +192,7 @@ class _LiveStatePageState extends State<LiveStatePage> {
           ),
         Text(
           'Debounce: ${debounceSec.toStringAsFixed(1)}s '
-          '(${debounceSec == 0 ? "no debounce -- real fast work-cycle" : "filtering out shorter state changes"})',
+          '(${debounceSec == 0 ? "no debounce -- every reading shown immediately" : "filtering out shorter state changes"})',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 12),

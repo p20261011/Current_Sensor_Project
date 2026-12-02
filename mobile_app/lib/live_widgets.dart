@@ -38,7 +38,10 @@ Color colorForLabel(String? label, int? fallbackIndex) {
       return palette[2];
     case 'on':
     case 'load':
+    case 'normal':
       return palette[1];
+    case 'peak':
+      return palette[0];
   }
   return colorFor(fallbackIndex);
 }

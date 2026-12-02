@@ -58,6 +58,11 @@ MACHINE_PRESETS = {
         "path": "data/induction_motor_ct/InductionMotorDataset.xlsx",
         "loader": "induction_motor_ct",
     },
+    "cnc_machine": {
+        "label": "CNC Machine",
+        "path": "archive/predictive_maintenance_v3.csv",
+        "loader": "cnc_machine",
+    },
 }
 
 
@@ -80,6 +85,8 @@ def _load_dataframe(machine_id: str) -> pd.DataFrame:
         from current_transformer.data_loader import load_data
     elif loader == "induction_motor_ct":
         from induction_motor_ct.data_loader import load_data
+    elif loader == "cnc_machine":
+        from cnc_machine.data_loader import load_data
     else:
         raise ValueError(f"Unknown loader '{loader}' for machine '{machine_id}'")
 
