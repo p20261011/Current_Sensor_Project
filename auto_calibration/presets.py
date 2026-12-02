@@ -86,10 +86,17 @@ def _load_dataframe(machine_id: str) -> pd.DataFrame:
     return load_data(path)
 
 
-def load_signal(machine_id: str) -> tuple[np.ndarray, float]:
-    """Return (i_avg signal, sample_rate_hz) for a preset machine_id."""
+def load_signal_with_timestamps(machine_id: str) -> tuple[np.ndarray, float, np.ndarray]:
+    """Return (i_avg signal, sample_rate_hz, timestamps) for a preset machine_id."""
     df = _load_dataframe(machine_id)
     signal = df["i_avg"].to_numpy()
+    timestamps = df["timestamp"].to_numpy()
     diffs = df["timestamp"].diff().dropna().dt.total_seconds()
     sample_rate = 1.0 / diffs.median()
+    return signal, sample_rate, timestamps
+
+
+def load_signal(machine_id: str) -> tuple[np.ndarray, float]:
+    """Return (i_avg signal, sample_rate_hz) for a preset machine_id."""
+    signal, sample_rate, _ = load_signal_with_timestamps(machine_id)
     return signal, sample_rate

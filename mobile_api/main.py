@@ -47,7 +47,7 @@ from pydantic import BaseModel
 from auto_calibration.calibrate import _window_rms
 from auto_calibration.live_classifier import DebouncedClassifier, default_debounce_sec
 from auto_calibration.persistence import list_calibrated_machines, load_calibration
-from auto_calibration.presets import MACHINE_PRESETS, load_signal
+from auto_calibration.presets import MACHINE_PRESETS, load_signal_with_timestamps
 
 app = FastAPI(title="Current Sensor Mobile API")
 app.add_middleware(
@@ -108,26 +108,46 @@ def _ensure_machine(machine_id: str) -> dict:
         raise HTTPException(status_code=404, detail=f"No recording source known for '{machine_id}'.")
 
     cfg = load_calibration(machine_id)
-    signal, sample_rate = load_signal(machine_id)
-    window_vals = _window_rms(np.asarray(signal, dtype=np.float64), sample_rate, cfg["state_window_size_sec"])
+    signal, sample_rate, timestamps = load_signal_with_timestamps(machine_id)
+    signal = np.asarray(signal, dtype=np.float64)
+    state_window_size_sec = cfg["state_window_size_sec"]
+    window_vals = _window_rms(signal, sample_rate, state_window_size_sec)
+
+    # Same chunking _window_rms uses internally, applied to the timestamps
+    # instead of the signal, so window i's timestamp lines up exactly with
+    # results[i] -- each window's timestamp is its chunk's first raw sample.
+    chunk_len = max(1, int(round(state_window_size_sec * sample_rate)))
+    n_chunks = len(window_vals)
+    window_timestamps = timestamps[: n_chunks * chunk_len : chunk_len][:n_chunks]
 
     debouncer = DebouncedClassifier(cfg)
     results = [debouncer.update(v) for v in window_vals]
 
-    state_window_size_sec = cfg["state_window_size_sec"]
     labels = cfg["states"]["labels"]
     counts = [0] * len(labels)
-    for r in results:
+    daily_breakdown: dict[str, dict[str, float]] = {}
+    for r, ts in zip(results, window_timestamps):
         idx = r["state_index"]
-        if idx is not None and 0 <= idx < len(counts):
-            counts[idx] += 1
+        if idx is None or not (0 <= idx < len(counts)):
+            continue
+        counts[idx] += 1
+        label = labels[idx]
+        date_str = str(ts)[:10]
+        day = daily_breakdown.setdefault(date_str, {lbl: 0.0 for lbl in labels})
+        day[label] += state_window_size_sec
     state_durations_sec = {label: count * state_window_size_sec for label, count in zip(labels, counts)}
+
+    last = results[-1] if results else None
 
     entry = {
         "cfg": cfg,
         "window_vals": window_vals,
         "results": results,
         "state_durations_sec": state_durations_sec,
+        "daily_breakdown": dict(sorted(daily_breakdown.items())),
+        "current_state": last["state"] if last else None,
+        "current_state_index": last["state_index"] if last else None,
+        "current_value": last["value"] if last else None,
     }
     _machine_cache[machine_id] = entry
     return entry
@@ -148,6 +168,39 @@ def list_machines():
                 "labels": cfg["states"]["labels"],
                 "well_separated": cfg["states"]["well_separated"],
                 "warning": _off_gap_warning(cfg, entry["window_vals"]),
+                "current_state": entry["current_state"],
+                "current_state_index": entry["current_state_index"],
+                "current_value": entry["current_value"],
+                "state_durations_sec": entry["state_durations_sec"],
+            }
+        )
+    return out
+
+
+@app.get("/api/daily_summary")
+def daily_summary():
+    """
+    Every calibrated machine's time-in-state broken down by calendar day,
+    for the dashboard's combined cross-machine Daily Summary page. Most
+    recordings only span one real day; Milling (6 days) and Wave Soldering
+    (3 days) are the ones where this is actually interesting.
+    """
+    out = []
+    for machine_id in list_calibrated_machines():
+        if machine_id not in MACHINE_PRESETS:
+            continue
+        entry = _ensure_machine(machine_id)
+        cfg = entry["cfg"]
+        days = [
+            {"date": date_str, "state_durations_sec": durations}
+            for date_str, durations in entry["daily_breakdown"].items()
+        ]
+        out.append(
+            {
+                "id": machine_id,
+                "label": MACHINE_PRESETS[machine_id]["label"],
+                "labels": cfg["states"]["labels"],
+                "days": days,
             }
         )
     return out

@@ -46,6 +46,16 @@ Future<Map<String, dynamic>> fetchLiveTail(String machineId, {int n = 300}) asyn
   return jsonDecode(response.body) as Map<String, dynamic>;
 }
 
+/// Every calibrated machine's time-in-state broken down by calendar day --
+/// feeds the combined, cross-machine Daily Summary page.
+Future<List<dynamic>> fetchDailySummary() async {
+  final response = await http.get(Uri.parse('$apiBaseUrl/api/daily_summary'));
+  if (response.statusCode != 200) {
+    throw Exception('Server returned ${response.statusCode}');
+  }
+  return jsonDecode(response.body) as List<dynamic>;
+}
+
 /// Clears a machine's live session (history, duration totals, debounce
 /// state) so a fresh demo run starts from zero.
 Future<void> resetLiveSession(String machineId) async {

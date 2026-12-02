@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
 import 'api_client.dart';
+import 'daily_summary_page.dart';
 import 'live_state_page.dart';
+import 'live_widgets.dart';
 
 class MachineListPage extends StatefulWidget {
   const MachineListPage({super.key});
@@ -28,7 +30,20 @@ class _MachineListPageState extends State<MachineListPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Machines')),
+      appBar: AppBar(
+        title: const Text('Machines'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.calendar_month),
+            tooltip: 'Daily summary',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const DailySummaryPage()),
+              );
+            },
+          ),
+        ],
+      ),
       body: FutureBuilder<List<dynamic>>(
         future: _machines,
         builder: (context, snapshot) {
@@ -72,13 +87,30 @@ class _MachineListPageState extends State<MachineListPage> {
                 final labels = List<String>.from(m['labels'] as List);
                 final wellSeparated = m['well_separated'] as bool;
                 final warning = m['warning'] as String?;
+                final currentState = m['current_state'] as String?;
+                final currentStateIndex = m['current_state_index'] as int?;
+                final currentValue = m['current_value'] as num?;
 
                 return Card(
                   child: ListTile(
-                    leading: Icon(
-                      wellSeparated ? Icons.check_circle_outline : Icons.warning_amber_rounded,
-                      color: wellSeparated ? Colors.green : Colors.orange,
-                    ),
+                    leading: wellSeparated
+                        ? Container(
+                            width: 18,
+                            height: 18,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: colorForLabel(currentState, currentStateIndex),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: colorForLabel(currentState, currentStateIndex)
+                                      .withValues(alpha: 0.55),
+                                  blurRadius: 8,
+                                  spreadRadius: 1,
+                                ),
+                              ],
+                            ),
+                          )
+                        : const Icon(Icons.warning_amber_rounded, color: Colors.orange),
                     title: Text(m['label'] as String),
                     subtitle: Text(
                       wellSeparated
@@ -90,7 +122,34 @@ class _MachineListPageState extends State<MachineListPage> {
                           ? null
                           : TextStyle(color: Colors.orange.shade800),
                     ),
-                    trailing: const Icon(Icons.chevron_right),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (wellSeparated && currentValue != null)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  (currentState ?? '?').toUpperCase(),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: colorForLabel(currentState, currentStateIndex),
+                                  ),
+                                ),
+                                Text(
+                                  '${currentValue.toStringAsFixed(2)} A',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ],
+                            ),
+                          ),
+                        const Icon(Icons.chevron_right),
+                      ],
+                    ),
                     onTap: () {
                       Navigator.of(context).push(
                         MaterialPageRoute(
