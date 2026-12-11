@@ -6,6 +6,9 @@ __pycache__/
 # Per-machine calibration profiles (generated state, not source code)
 auto_calibration/profiles/
 
+# Cached trained ML holdout models (regenerated from code + dataset)
+auto_calibration/ml_models/
+
 # Raw Mendeley induction-motor dataset (~150MB, 39 CSVs) -- too large to
 # version-control and freely re-downloadable from
 # https://data.mendeley.com/datasets/gxdd74czwh/1

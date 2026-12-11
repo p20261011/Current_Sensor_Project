@@ -46,6 +46,7 @@ from pydantic import BaseModel
 
 from auto_calibration.calibrate import _window_rms
 from auto_calibration.live_classifier import DebouncedClassifier, default_debounce_sec
+from auto_calibration.ml_classifier import classify_signal_ml, load_or_train_holdout_model
 from auto_calibration.persistence import list_calibrated_machines, load_calibration
 from auto_calibration.presets import MACHINE_PRESETS, load_signal_with_timestamps
 
@@ -137,8 +138,16 @@ def _ensure_machine(machine_id: str) -> dict:
     n_chunks = len(window_vals)
     window_timestamps = timestamps[: n_chunks * chunk_len : chunk_len][:n_chunks]
 
-    debouncer = DebouncedClassifier(cfg, debounce_sec=_debounce_sec(cfg))
-    results = [debouncer.update(v) for v in window_vals]
+    if cfg["states"].get("method") == "ml_gradient_boosted":
+        # This machine's states aren't a per-machine fit at all -- they
+        # come from a model trained only on OTHER machine types (see
+        # auto_calibration/ml_classifier.py). No debounce: cfg's
+        # debounce_sec_override is 0.0 for this method.
+        model = load_or_train_holdout_model(cfg["states"]["held_out_machine_type"])
+        results = classify_signal_ml(window_vals, model)
+    else:
+        debouncer = DebouncedClassifier(cfg, debounce_sec=_debounce_sec(cfg))
+        results = [debouncer.update(v) for v in window_vals]
 
     labels = cfg["states"]["labels"]
     counts = [0] * len(labels)
