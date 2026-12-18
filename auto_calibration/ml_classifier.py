@@ -9,9 +9,13 @@ not just a new machine_id, a whole new machine_type.
 
 Validated (see the "Today's Progress" deck / conversation): trained on
 3 of the 4 predictive_maintenance_v3.csv machine types, tested on the 4th,
-leave-one-type-out accuracy ranged 93.7-96.9%, with idle/normal recall at
-97-100% and peak recall weaker (29-65%, since peak is rare and often looks
-like a brief spike in normal).
+leave-one-type-out accuracy is ~96-98%, with idle/normal recall at
+97-100% and peak recall (rare, ~6% of rows, easily confused with a brief
+spike in normal) at 74-86% -- up from an initial 29-74% baseline, after
+adding the elevated_run_length feature and class-balanced training
+weights (see peak_experiments.py ablation: this combination recovered
+nearly all the peak-recall gain of every variant tried, including a
+richer rolling window, without that variant's accuracy cost on CNC).
 
 Only features computed RELATIVE to a machine's own baseline are used
 (never raw amps) -- that's what lets a model trained on, say, CNC +
@@ -31,7 +35,8 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 DATASET_PATH = Path(__file__).resolve().parent.parent / "archive" / "predictive_maintenance_v3.csv"
 MODELS_DIR = Path(__file__).resolve().parent / "ml_models"
 
-FEATURES = ["zscore", "ratio_to_idle_floor", "rate_of_change", "rolling_std"]
+FEATURES = ["zscore", "ratio_to_idle_floor", "rate_of_change", "rolling_std", "elevated_run_length"]
+ELEVATED_ZSCORE_THRESHOLD = 1.0
 LABELS = ["idle", "normal", "peak"]
 _label_to_idx = {label: i for i, label in enumerate(LABELS)}
 
@@ -52,7 +57,18 @@ def build_features(values: np.ndarray) -> np.ndarray:
     rate_of_change = c.diff().fillna(0.0)
     rolling_std = c.rolling(5, min_periods=1).std().fillna(0.0)
 
-    return np.column_stack([zscore, ratio_to_idle_floor, rate_of_change, rolling_std])
+    # Duration signal: how many consecutive prior readings (including this
+    # one) have had an elevated zscore -- separates a sustained peak from a
+    # brief spike that looks identical in a single window. This is a
+    # run-length over the feature itself, never the label, so it's valid
+    # at inference time.
+    elevated = (zscore > ELEVATED_ZSCORE_THRESHOLD).astype(int)
+    run_length = elevated.groupby((elevated != elevated.shift()).cumsum()).cumcount() + 1
+    elevated_run_length = (run_length * elevated).astype(float)
+
+    return np.column_stack(
+        [zscore, ratio_to_idle_floor, rate_of_change, rolling_std, elevated_run_length]
+    )
 
 
 def _build_training_table(exclude_machine_type: str) -> tuple[np.ndarray, np.ndarray]:
@@ -69,12 +85,20 @@ def _build_training_table(exclude_machine_type: str) -> tuple[np.ndarray, np.nda
     return np.vstack(feats), np.concatenate(labels)
 
 
+def _balanced_sample_weight(y: np.ndarray) -> np.ndarray:
+    """Weight each row inversely to its class's frequency, so peak (~6%
+    of rows) isn't drowned out by idle/normal during training."""
+    classes, counts = np.unique(y, return_counts=True)
+    freq = dict(zip(classes, counts))
+    return np.array([len(y) / (len(classes) * freq[yi]) for yi in y])
+
+
 def train_holdout_model(exclude_machine_type: str) -> HistGradientBoostingClassifier:
     """Train on every machine_type EXCEPT exclude_machine_type -- a genuine
     leave-one-machine-type-out model, not just leave-one-machine-out."""
     X, y = _build_training_table(exclude_machine_type)
     clf = HistGradientBoostingClassifier(max_depth=4, random_state=0)
-    clf.fit(X, y)
+    clf.fit(X, y, sample_weight=_balanced_sample_weight(y))
     return clf
 
 
